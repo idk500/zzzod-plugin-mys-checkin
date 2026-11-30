@@ -9,6 +9,8 @@
 | 游戏签到 | ✅ 实机验证 | 2026-11-06 实机通过（含日志编码修复） |
 | 米游币打卡 / 库街区 | ✅ 已实现 | 随签到链路执行 |
 | GUI 配置页 | ✅ 实机验证 | 2026-11-08 实机通过：设置页内手机号验证码登录 + 签到选项 |
+| 三态结果上报 | ✅ 实机验证 | 2026-11-30：完成/未启用跳过/失败分开报，未启用不再冒充「完成」（实机探测通过） |
+| 失败弹窗协助登录 | ✅ 组件级验证 | 2026-11-30：登录态失效时弹出独立登录助手，倒计时自动关闭不阻塞一条龙；登录成功自动重签。端到端待链路实跑观察 |
 
 ![设置页](mys_checkin/assets/ui/setting_page.png)
 
@@ -61,12 +63,14 @@ python mys_checkin/mys_login.py status    # 核对登录态与权限
 | --- | --- | --- |
 | probe_mode | 关 | 打开后只运行 `checkin.py test` 查询登录/签到状态，不真实签到。仅用于排查，长期开着等于没签 |
 | timeout_seconds | 300 | 子进程超时（米游币多分区打卡较慢，可调大） |
+| popup_on_fail | 开 | 签到失败且属登录态问题时，弹出独立登录助手窗口让用户当场重登；窗口倒计时自动关闭 + 宿主限时等待，双保险不阻塞一条龙；登录成功自动重签（probe 模式只重跑探测） |
+| popup_wait_seconds | 300 | 登录助手窗口倒计时秒数（最小 30） |
 
-米游币开关、签到游戏列表可在 **GUI 设置页**直接调整；库街区 / 微博等其余开关在 `mys_checkin/vendor/config.json` 中调整（`kuro.enabled`、`weibo.enabled`）。
+米游币开关、签到游戏列表、失败弹窗开关均可在 **GUI 设置页**直接调整；库街区 / 微博等其余开关在 `mys_checkin/vendor/config.json` 中调整（`kuro.enabled`、`weibo.enabled`）。
 
 ## 运行结果
 
-每次运行写入 `.debug/mys_checkin/last_run.json`（状态、退出码、state 快照），签到明细见运行日志中 `[checkin]` 前缀行。
+每次运行写入 `.debug/mys_checkin/last_run.json`（状态、退出码、逐模块明细、state 快照）；内核另写 `mys_checkin/vendor/last_result.json`（结构化三态结果，供弹窗判定 need_relogin）。签到明细见运行日志中 `[checkin]` 前缀行。
 
 ## 风险说明
 

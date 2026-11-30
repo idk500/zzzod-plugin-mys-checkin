@@ -1352,10 +1352,13 @@ def onepush_send(provider: str, params: dict, title: str, content: str) -> tuple
 
 
 def onepush_content(results: list) -> str:
-    """把各模块结果渲染成推送正文；失败明细逐条列出，超 5 条截断防止推送内容过长"""
+    """把各模块结果渲染成推送正文；status 区分 完成/未启用/失败，失败明细逐条列出，超 5 条截断防止推送内容过长"""
     lines = []
-    for name, ok, errors in results:
-        if ok:
+    for name, status, errors in results:
+        if status == "disabled":
+            lines.append(f"⚪ {name}：未启用，跳过")
+            continue
+        if status == "ok":
             lines.append(f"✅ {name}：完成")
             continue
         errors = [e for e in errors if e] or ["失败原因未知，详见日志"]
@@ -1391,8 +1394,11 @@ def onepush_push(results: list) -> None:
                     f"{', '.join(missing)}（请在 config.json 的 onepush.params 中补齐）")
         return
 
-    all_ok = all(ok for _, ok, _ in results)
-    title = "✅ 每日签到全部完成" if all_ok else "⚠️ 每日签到存在失败项"
+    all_ok = all(status == "ok" for _, status, _ in results)
+    title = ("✅ 每日签到全部完成" if all_ok
+             else ("✅ 每日签到完成（部分模块未启用）"
+                   if all(s != "fail" for _, s, _ in results)
+                   else "⚠️ 每日签到存在失败项"))
     content = onepush_content(results)
 
     ok, detail = onepush_send(provider, params, title, content)
@@ -1404,50 +1410,119 @@ def onepush_push(results: list) -> None:
 
 # ════════════════════════════ 主流程 ════════════════════════════
 
+RELOGIN_KEYWORDS = re.compile(r"登录|token|过期|stoken|cookie", re.I)
+
+
+def classify_relogin(errors: list) -> bool:
+    """失败原因是否属于登录态问题（需要人工重新登录，可弹窗协助）"""
+    return any(RELOGIN_KEYWORDS.search(e) for e in errors if e)
+
+
+def write_last_result(results: list) -> dict:
+    """把本轮结果落盘 last_result.json，供插件宿主（一条龙）与 GUI 读取。
+
+    status 取值：ok=完成 / disabled=未启用跳过 / fail=失败。
+    宿主必须区分三者 —— 把「未启用」报成「完成」是误导。
+    """
+    modules = [{"name": n, "status": s, "errors": [e for e in es if e]}
+               for n, s, es in results]
+    fails = [m for m in modules if m["status"] == "fail"]
+    report = {
+        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "all_ok": not fails,
+        "need_relogin": any(classify_relogin(m["errors"]) for m in fails),
+        "modules": modules,
+    }
+    try:
+        with open(ROOT / "last_result.json", "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log.warning(f"写 last_result.json 失败：{e}")
+    return report
+
+
 def cmd_run() -> int:
     log.info(f"════ 每日打卡签到开始（{datetime.now():%Y-%m-%d %H:%M:%S}）════")
+    # (名称, 执行函数, 启用开关读取器)；未启用在宿主侧提前判定，不再冒充「完成」
+    modules = (
+        ("米游社", mihoyo_run, lambda: CONFIG["mihoyo"]["enabled"]),
+        ("库街区", kuro_sign, lambda: CONFIG["kuro"]["enabled"]),
+        ("微博超话", weibo_run, lambda: CONFIG["weibo"]["enabled"]),
+    )
     results = []
-    for name, run in (("米游社", mihoyo_run), ("库街区", kuro_sign), ("微博超话", weibo_run)):
+    for name, run, is_enabled in modules:
+        if not is_enabled():
+            log.info(f"{name}模块未启用，跳过（不计入成功）")
+            results.append((name, "disabled", []))
+            continue
         ok, errors = run()
-        results.append((name, ok, errors))
+        results.append((name, "ok" if ok else "fail", errors))
+    report = write_last_result(results)
     log.info("══════════════ 执行汇总 ══════════════")
-    for name, ok, _ in results:
-        log.info(f"  {name}：{'完成' if ok else '存在失败项，详见上方日志'}")
+    for name, status, errors in results:
+        if status == "fail":
+            first = (errors[0] if errors and errors[0] else "原因未知，详见上方日志")
+            extra = f"（共 {len(errors)} 项）" if len(errors) > 1 else ""
+            log.info(f"  {name}：失败——{first}{extra}")
+        elif status == "disabled":
+            log.info(f"  {name}：未启用，跳过")
+        else:
+            log.info(f"  {name}：完成")
     onepush_push(results)
-    return 0 if all(ok for _, ok, _ in results) else 1
+    return 0 if report["all_ok"] else 1
 
 
 def cmd_test() -> int:
-    """只查询不执行：校验登录状态"""
+    """只查询不执行：校验登录状态；结果同样落盘 last_result.json（probe 模式弹窗依据）"""
     log.info("─── 登录状态检查（只查询，不执行任何签到）───")
+    results = []
     m = CONFIG["mihoyo"]
     if m["stoken"]:
         if mi_ensure_web_auth(m):
             log.info("米游社登录态：有效（stoken 与 cookie_token 均正常）")
+            results.append(("米游社", "ok", []))
         else:
-            log.info("米游社登录态：已失效，请重新执行 python checkin.py login 扫码登录")
+            log.info("米游社登录态：已失效，请重新执行登录")
+            results.append(("米游社", "fail", ["登录态已失效，请重新登录"]))
     else:
         log.info("米游社：未登录")
+        results.append(("米游社", "fail", ["尚未登录（缺少 stoken），请先执行登录"]))
 
     k = CONFIG["kuro"]
-    if k["token"]:
-        mine = kuro_request(KURO_MINE_URL, kuro_user_headers(k), {})
-        if mine.get("code") == 200:
-            log.info("库街区 token：有效")
-        elif mine.get("code") == 220:
-            log.info("库街区 token：已过期，请重新短信登录")
+    if k["enabled"]:
+        if k["token"]:
+            mine = kuro_request(KURO_MINE_URL, kuro_user_headers(k), {})
+            if mine.get("code") == 200:
+                log.info("库街区 token：有效")
+                results.append(("库街区", "ok", []))
+            elif mine.get("code") == 220:
+                log.info("库街区 token：已过期，请重新短信登录")
+                results.append(("库街区", "fail", ["token 已过期，请重新登录"]))
+            else:
+                log.info(f"库街区 token：状态异常（{mine.get('code')} {mine.get('message')}）")
+                results.append(("库街区", "fail",
+                                [f"token 状态异常（{mine.get('code')}）"]))
         else:
-            log.info(f"库街区 token：状态异常（{mine.get('code')} {mine.get('message')}）")
+            log.info("库街区：未登录")
+            results.append(("库街区", "fail", ["尚未登录（缺少 token），请先执行登录"]))
     else:
-        log.info("库街区：未登录")
+        results.append(("库街区", "disabled", []))
 
     w = CONFIG["weibo"]
-    if w["cookie"]:
-        ok, who = wb_verify_login(w)
-        log.info(f"微博 Cookie：{'有效，昵称：' + who if ok else '已失效，请重新复制'}")
+    if w["enabled"]:
+        if w["cookie"]:
+            ok, who = wb_verify_login(w)
+            log.info(f"微博 Cookie：{'有效，昵称：' + who if ok else '已失效，请重新复制'}")
+            results.append(("微博超话", "ok" if ok else "fail",
+                            [] if ok else ["Cookie 已失效，请重新登录"]))
+        else:
+            log.info("微博：未登录")
+            results.append(("微博超话", "fail", ["尚未登录（缺少 Cookie），请先执行登录"]))
     else:
-        log.info("微博：未登录")
-    return 0
+        results.append(("微博超话", "disabled", []))
+
+    report = write_last_result(results)
+    return 0 if report["all_ok"] else 1
 
 
 def main() -> int:

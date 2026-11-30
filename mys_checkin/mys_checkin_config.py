@@ -32,3 +32,26 @@ class MysCheckinConfig(ApplicationConfig):
     @timeout_seconds.setter
     def timeout_seconds(self, new_value: int) -> None:
         self.update('timeout_seconds', new_value)
+
+    @property
+    def popup_on_fail(self) -> bool:
+        """登录态失效导致签到失败时, 弹出登录助手窗口让用户当场重新登录。
+
+        窗口自带倒计时自动关闭, 且宿主限时等待——任何情况下都不阻塞一条龙。
+        默认开启: 签到失败大多因登录态失效, 静默报错用户根本无从处理。
+        """
+        return self.get('popup_on_fail', True)
+
+    @popup_on_fail.setter
+    def popup_on_fail(self, new_value: bool) -> None:
+        self.update('popup_on_fail', new_value)
+
+    @property
+    def popup_wait_seconds(self) -> int:
+        """登录助手窗口的自动关闭倒计时秒数(默认 300, 最小 30)"""
+        value = self.get('popup_wait_seconds', 300)
+        return value if value >= 30 else 300
+
+    @popup_wait_seconds.setter
+    def popup_wait_seconds(self, new_value: int) -> None:
+        self.update('popup_wait_seconds', max(30, int(new_value)))

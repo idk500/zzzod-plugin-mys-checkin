@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon, InfoBar, LineEdit, PushButton
 
+from one_dragon.base.operation.application import application_const
 from one_dragon.utils.i18_utils import gt
 from one_dragon_qt.widgets.column import Column
 from one_dragon_qt.widgets.setting_card.check_box_setting_card import (
@@ -123,6 +124,29 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
         )
         content.add_widget(self.login_input_card)
 
+        # ── 失败协助 ──
+        self.popup_switch = SwitchSettingCard(
+            icon=FluentIcon.INFO,
+            title='失败时弹出登录助手',
+            content='登录态失效导致签到失败时弹出窗口让用户当场重登；'
+                    '窗口倒计时自动关闭，不阻塞一条龙',
+        )
+        self.popup_switch.value_changed.connect(self._on_popup_changed)
+        content.add_widget(self.popup_switch)
+
+        self.popup_wait_input = LineEdit()
+        self.popup_wait_input.setPlaceholderText('300')
+        self.popup_wait_input.setFixedWidth(100)
+        self.popup_wait_save_btn = PushButton(text=gt('保存秒数'))
+        self.popup_wait_save_btn.clicked.connect(self._on_popup_wait_save)
+        self.popup_wait_card = MultiPushSettingCard(
+            icon=FluentIcon.TIMER,
+            title='登录助手等待秒数',
+            content='弹窗倒计时自动关闭的秒数（最小 30，默认 300）',
+            btn_list=[self.popup_wait_input, self.popup_wait_save_btn],
+        )
+        content.add_widget(self.popup_wait_card)
+
         # ── 签到选项 ──
         self.bbs_switch = SwitchSettingCard(
             icon=FluentIcon.SHARE,
@@ -148,6 +172,7 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
     def on_interface_shown(self) -> None:
         VerticalScrollInterface.on_interface_shown(self)
         self._refresh_status()
+        self._refresh_assist_cards()
 
     def on_interface_hidden(self) -> None:
         VerticalScrollInterface.on_interface_hidden(self)
@@ -239,6 +264,42 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
             self.login_input_card.setContent(text)
 
     # ---------- 配置 ----------
+
+    def _load_config(self):
+        from . import mys_checkin_const
+        return self.ctx.run_context.get_config(
+            app_id=mys_checkin_const.APP_ID,
+            instance_idx=self.ctx.current_instance_idx,
+            group_id=application_const.DEFAULT_GROUP_ID,
+        )
+
+    def _on_popup_changed(self, value: bool) -> None:
+        try:
+            self._load_config().popup_on_fail = value
+        except Exception as e:
+            self._show_toast(f'保存失败：{e}', error=True)
+            self._refresh_assist_cards()
+
+    def _on_popup_wait_save(self) -> None:
+        text = self.popup_wait_input.text().strip()
+        if not text.isdigit() or int(text) < 30:
+            self._show_toast('请输入不小于 30 的整数秒数', error=True)
+            return
+        try:
+            self._load_config().popup_wait_seconds = int(text)
+            self._show_toast('已保存')
+            self.popup_wait_input.clear()
+        except Exception as e:
+            self._show_toast(f'保存失败：{e}', error=True)
+
+    def _refresh_assist_cards(self) -> None:
+        try:
+            cfg = self._load_config()
+            self.popup_switch.setValue(bool(cfg.popup_on_fail), emit_signal=False)
+            self.popup_wait_card.setContent(
+                f'当前：{cfg.popup_wait_seconds} 秒后自动关闭')
+        except Exception:
+            pass
 
     def _on_bbs_changed(self, value: bool) -> None:
         ok, msg = mys_login_backend.set_bbs_checkin(value)
