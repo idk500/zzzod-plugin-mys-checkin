@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import time
+
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QLabel, QWidget
 from qfluentwidgets import FluentIcon, InfoBar, LineEdit, PushButton
 
 from one_dragon.base.operation.application import application_const
@@ -63,6 +66,60 @@ class SmsVerifyRunner(QThread):
         self.result_signal.emit(ok, msg)
 
 
+class QrCreateRunner(QThread):
+    """后台创建扫码登录二维码（网络请求不阻塞界面）"""
+
+    result_signal = Signal(object, str, str)  # png 字节（None=失败）, 展示文本, ticket
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        QThread.__init__(self, parent)
+
+    def run(self) -> None:
+        try:
+            png, text, ticket = mys_login_backend.qr_create()
+        except Exception as e:
+            png, text, ticket = None, f"创建二维码失败：{e}", ""
+        self.result_signal.emit(png, text, ticket)
+
+
+class QrPollRunner(QThread):
+    """后台轮询扫码状态；确认后凭据由内核落盘"""
+
+    status_signal = Signal(str)      # "Scanned" / "Expired"
+    done_signal = Signal(bool, str)  # 是否成功, 消息
+
+    def __init__(self, ticket: str, parent: QWidget | None = None) -> None:
+        QThread.__init__(self, parent)
+        self._ticket: str = ticket
+        self._stop: bool = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        deadline = time.time() + 300
+        while not self._stop and time.time() < deadline:
+            try:
+                qr = mys_login_backend.qr_query(self._ticket)
+            except Exception as e:
+                self.done_signal.emit(False, f"轮询扫码状态失败：{e}")
+                return
+            status = qr.get("status", "")
+            if status == "Confirmed":
+                ok, msg = mys_login_backend.qr_finish(
+                    qr.get("payload") or {}, qr.get("cookies") or {})
+                self.done_signal.emit(ok, msg)
+                return
+            if status == "Scanned":
+                self.status_signal.emit("Scanned")
+            elif status == "Expired":
+                self.status_signal.emit("Expired")
+                return
+            time.sleep(2.5)
+        if not self._stop:
+            self.done_signal.emit(False, "等待扫码超时（5 分钟），请重新生成二维码")
+
+
 class MysCheckinSettingInterface(VerticalScrollInterface):
     """米游社签到配置页：登录入口 + 签到选项。
 
@@ -85,6 +142,9 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
         self._sms_runner: SmsSendRunner | None = None
         self._verify_runner: SmsVerifyRunner | None = None
         self._updating_checkboxes: bool = False
+        self._qr_runner: QrCreateRunner | None = None
+        self._qr_poll: QrPollRunner | None = None
+        self._qr_ticket: str = ''
 
     def get_content_widget(self) -> QWidget:
         content = Column()
@@ -124,6 +184,22 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
         )
         content.add_widget(self.login_input_card)
 
+        # ── 扫码登录（推荐）──
+        # 2026-12 起 stoken 兑换 cookie_token 的接口已被米游社停用，
+        # 游戏签到凭据只能通过扫码（web 通道）或登录响应直接下发获取。
+        self.qr_image_label = QLabel()
+        self.qr_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_image_label.setFixedSize(200, 200)
+        self.qr_generate_btn = PushButton(text=gt('生成二维码'))
+        self.qr_generate_btn.clicked.connect(self._on_qr_generate)
+        self.qr_card = MultiPushSettingCard(
+            icon=FluentIcon.QRCODE,
+            title='扫码登录（推荐）',
+            content='生成二维码后用米游社 App 扫一扫，游戏签到凭据直接下发',
+            btn_list=[self.qr_image_label, self.qr_generate_btn],
+        )
+        content.add_widget(self.qr_card)
+
         # ── 失败协助 ──
         self.popup_switch = SwitchSettingCard(
             icon=FluentIcon.INFO,
@@ -140,7 +216,7 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
         self.popup_wait_save_btn = PushButton(text=gt('保存秒数'))
         self.popup_wait_save_btn.clicked.connect(self._on_popup_wait_save)
         self.popup_wait_card = MultiPushSettingCard(
-            icon=FluentIcon.TIMER,
+            icon=FluentIcon.STOP_WATCH,
             title='登录助手等待秒数',
             content='弹窗倒计时自动关闭的秒数（最小 30，默认 300）',
             btn_list=[self.popup_wait_input, self.popup_wait_save_btn],
@@ -177,6 +253,9 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
     def on_interface_hidden(self) -> None:
         VerticalScrollInterface.on_interface_hidden(self)
         self._pending_mobile = ''
+        if self._qr_poll is not None:
+            self._qr_poll.stop()
+            self._qr_poll = None
 
     # ---------- 状态刷新 ----------
 
@@ -206,6 +285,54 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
             card.check_box.setChecked(game_key in signed_games)
             card.check_box.blockSignals(False)
         self._updating_checkboxes = False
+
+    # ---------- 扫码登录 ----------
+
+    def _on_qr_generate(self) -> None:
+        self.qr_generate_btn.setEnabled(False)
+        self.qr_card.setContent('正在生成二维码…')
+        self.qr_image_label.clear()
+        self._qr_runner = QrCreateRunner(self)
+        self._qr_runner.result_signal.connect(self._on_qr_created)
+        self._qr_runner.start()
+
+    def _on_qr_created(self, png, text: str, ticket: str) -> None:
+        self.qr_generate_btn.setEnabled(True)
+        if png:
+            pix = QPixmap()
+            pix.loadFromData(png)
+            self.qr_image_label.setPixmap(
+                pix.scaled(self.qr_image_label.size(),
+                           Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation))
+            self._qr_ticket = ticket
+            self.qr_card.setContent('请用米游社 App → 我 → 左上角扫一扫')
+            self._qr_poll = QrPollRunner(ticket, self)
+            self._qr_poll.status_signal.connect(self._on_qr_status)
+            self._qr_poll.done_signal.connect(self._on_qr_done)
+            self._qr_poll.start()
+        elif text.startswith('http'):
+            # 无 qrcode 库的兜底：展示链接让用户复制到手机浏览器打开
+            self.qr_image_label.clear()
+            self.qr_card.setContent(f'二维码组件缺失，请将此链接发到手机上打开后确认登录：\n{text}')
+            self._show_toast('请复制链接到手机浏览器完成登录', error=False)
+        else:
+            self.qr_image_label.clear()
+            self.qr_card.setContent(f'生成失败：{text}')
+            self._show_toast(f'生成二维码失败：{text}', error=True)
+
+    def _on_qr_status(self, status: str) -> None:
+        if status == 'Scanned':
+            self.qr_card.setContent('已扫码，请在手机上确认登录…')
+        elif status == 'Expired':
+            self.qr_card.setContent('二维码已过期，请重新生成')
+            self._show_toast('二维码已过期，请点击「生成二维码」重新生成', error=True)
+
+    def _on_qr_done(self, ok: bool, msg: str) -> None:
+        self._show_toast(msg, error=not ok)
+        if ok:
+            self.qr_card.setContent('登录成功，凭据已保存')
+            self._refresh_status()
 
     # ---------- 登录 ----------
 

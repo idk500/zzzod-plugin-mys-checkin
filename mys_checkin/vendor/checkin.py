@@ -47,7 +47,7 @@ TIMEOUT = 20
 MI_SALT_APP = "47f15f1b66bee46b816115d8e8e6ebb6"
 MI_SALT_WEB = "d9200c846b10886e8c874fc33c8f308b"
 MI_SALT_X6 = "t0qEgfub6cvueAPgR5m9aQWWVciEer7v"
-MI_VERSION = "2.109.0"
+MI_VERSION = "2.118.1"
 MI_UA = (
     "Mozilla/5.0 (Linux; Android 12; Unspecified Device) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Version/4.0 Chrome/103.0.5060.129 Mobile Safari/537.36 "
@@ -56,6 +56,12 @@ MI_UA = (
 
 MI_QR_CREATE_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin"
 MI_QR_QUERY_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/queryQRLoginStatus"
+# web 通道扫码（2026-12）：app 通道 stoken 兑换 cookie_token 的接口已停用（-464），
+# web 通道的 QR URL 自带 token_types=4，扫码确认后直接下发 cookie_token（免兑换）
+MI_QR_WEB_CREATE_URL = "https://passport-api.miyoushe.com/account/ma-cn-passport/web/createQRLogin"
+MI_QR_WEB_QUERY_URL = "https://passport-api.miyoushe.com/account/ma-cn-passport/web/queryQRLoginStatus"
+# stoken 兑换凭据的接口被官方退役的 retcode 集合（对齐现网社区共识）
+MI_EXCHANGE_RETIRED_CODES = {-464, -5300, 1002}
 MI_COOKIE_TOKEN_URL = "https://api-takumi.mihoyo.com/auth/api/getCookieAccountInfoBySToken"
 MI_ROLES_URL = "https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie"
 MI_TASKS_URL = "https://bbs-api.miyoushe.com/apihub/wapi/getUserMissionsState"
@@ -298,6 +304,34 @@ def http_request(method: str, url: str, **kwargs) -> dict:
             time.sleep(3)
 
 
+def http_request_with_cookies(method: str, url: str, **kwargs) -> tuple:
+    """同 http_request，但额外返回 Set-Cookie 字典（响应 200 时）。
+
+    返回 (json_dict, cookies_dict)；cookies_dict 取自响应的 Set-Cookie，
+    网络异常时第二项为空 dict。
+    """
+    kwargs.setdefault("timeout", (7, TIMEOUT))
+    proxy = _current_proxy()
+    if proxy:
+        kwargs["proxies"] = {"http": proxy, "https": proxy}
+    for attempt in range(1, 4):
+        try:
+            resp = SESSION.request(method, url, **kwargs)
+            cookies = {}
+            try:
+                for c in resp.cookies:
+                    cookies[c.name] = c.value
+            except Exception:
+                pass
+            return resp.json(), cookies
+        except (requests.RequestException, json.JSONDecodeError) as e:
+            if attempt == 3:
+                log.warning(f"请求失败（已重试 3 次）{url}：{e}")
+                return {"retcode": -1, "message": str(e)}, {}
+            log.warning(f"请求异常（第 {attempt} 次），3 秒后重试：{type(e).__name__}: {e}")
+            time.sleep(3)
+
+
 # ════════════════════════════ 米游社部分 ════════════════════════════
 
 def mi_stoken_cookie(m: dict) -> str:
@@ -309,7 +343,11 @@ def mi_stoken_cookie(m: dict) -> str:
 
 def mi_web_cookie(m: dict) -> str:
     account_id = m.get("account_id") or m.get("stuid", "")
-    return f"account_id={account_id};cookie_token={m['cookie_token']}"
+    ct = m.get("cookie_token", "")
+    # v2 凭据配 v2 身份字段（2026-12 web 通道扫码下发的是 cookie_token_v2）
+    if ct.startswith("v2_"):
+        return f"account_id_v2={account_id};cookie_token_v2={ct}"
+    return f"account_id={account_id};cookie_token={ct}"
 
 
 def mi_web_headers(m: dict) -> dict:
@@ -390,23 +428,33 @@ def mi_exchange_cookie_token(m: dict) -> bool:
 
 
 def mi_refresh_cookie_token(m: dict) -> bool:
-    """用 stoken 换新的 cookie_token：先走 passport 兑换接口，失败回退旧接口"""
+    """用 stoken 换新的 cookie_token。
+
+    2026-12：官方已停用两个兑换接口（-464/-5300/1002，对 App 通道 stoken），
+    stoken 本身可能还有效（米游币打卡可用），但 cookie_token 只能通过
+    重新登录（扫码走 web 通道直接下发）获得。
+    """
     if not m.get("stoken"):
         return False
     if mi_exchange_cookie_token(m):
         return True
-    # 回退：旧接口（对已建立会话的 stoken 通常有效）
+    # 回退：旧接口
     data = http_request("GET", MI_COOKIE_TOKEN_URL,
                         headers={"Accept": "application/json",
                                  "Cookie": mi_stoken_cookie(m)})
-    if data.get("retcode") == 0 and data.get("data", {}).get("cookie_token"):
+    rc = data.get("retcode")
+    if rc == 0 and data.get("data", {}).get("cookie_token"):
         m["cookie_token"] = data["data"]["cookie_token"]
         if not m.get("account_id"):
             m["account_id"] = m.get("stuid", "")
         save_config(CONFIG)
         log.info("米游社 cookie_token 已自动刷新")
         return True
-    log.warning(f"cookie_token 续期失败：{data.get('retcode')} {data.get('message')}")
+    if rc in MI_EXCHANGE_RETIRED_CODES:
+        log.info("stoken 兑换 cookie_token 的接口已被米游社停用（-464），"
+                 "请在设置页用扫码登录重新获取签到凭据（米游币打卡不受影响）")
+    else:
+        log.warning(f"cookie_token 续期失败：{rc} {data.get('message')}")
     return False
 
 
@@ -519,6 +567,33 @@ def mi_sms_send(mobile: str) -> tuple:
     return False, f"发送失败（{rc} {send.get('message')}），可改在 user.mihoyo.com 网页端获取验证码"
 
 
+def mi_collect_tokens(m: dict, tokens) -> list[str]:
+    """从登录响应的 tokens 数组收集凭据（token_type: 1=stoken, 2=ltoken, 4=cookie_token）。
+
+    2026-12 起兑换接口停用，cookie_token 只能在登录瞬间由响应直接下发，
+    因此登录流程要把响应里能拿的 token 全部收下。返回已收集的凭据名列表。
+    """
+    got = []
+    for t in tokens or []:
+        token = (t or {}).get("token", "")
+        if not token:
+            continue
+        ttype = t.get("token_type")
+        name_by_code = {1: "stoken", 2: "ltoken", 4: "cookie_token"}
+        name = name_by_code.get(ttype if isinstance(ttype, int) else -1,
+                                str(t.get("name", "")).lower())
+        if name == "stoken":
+            m["stoken"] = token
+            got.append("stoken")
+        elif name == "cookie_token":
+            m["cookie_token"] = token
+            got.append("cookie_token" + ("_v2" if token.startswith("v2_") else ""))
+        elif name == "ltoken":
+            m["ltoken"] = token
+            got.append("ltoken")
+    return got
+
+
 def mi_sms_verify(mobile: str, code: str) -> tuple:
     """用 手机号+验证码 完成米游社登录，返回 (是否成功, 提示信息)。供 CLI 与 GUI 共用。"""
     m = CONFIG["mihoyo"]
@@ -538,17 +613,26 @@ def mi_sms_verify(mobile: str, code: str) -> tuple:
                                           separators=(",", ":")))
     if result.get("retcode") == 0:
         info = result["data"]["user_info"]
-        m["stoken"] = result["data"]["token"]["token"]
         m["stuid"] = str(info["aid"])
         m["mid"] = str(info["mid"])
         m["account_id"] = m["stuid"]
-        # 先保存 stoken 再兑换 cookie_token，避免兑换失败时丢弃登录成果
+        got = mi_collect_tokens(m, result["data"].get("tokens")
+                                or ([result["data"].get("token")]
+                                    if result["data"].get("token") else []))
+        if "stoken" not in got:
+            m["stoken"] = ""
+            return False, "短信登录响应未返回 stoken，请重试"
+        # 先保存凭据再兑换 cookie_token，避免兑换失败时丢弃登录成果
         save_config(CONFIG)
         msg = f"米游社短信登录成功！stoken 已保存（uid={m['stuid']}）"
+        if "cookie_token" in got:
+            msg += "，cookie_token 已随登录下发，米游币打卡与游戏签到全部可用"
+            return True, msg
         if mi_refresh_cookie_token(m):
             msg += "，cookie_token 已兑换，米游币打卡与游戏签到全部可用"
         else:
-            msg += "，cookie_token 稍后自动重试（米游币打卡不受影响）"
+            msg += "，cookie_token 未能获取（兑换接口已停用，请在设置页用扫码登录补齐，"
+            msg += "米游币打卡不受影响）"
         return True, msg
     return False, (f"短信登录失败：{result.get('retcode')} {result.get('message')}"
                    f"（验证码 5 分钟内有效，可重试）")
@@ -571,28 +655,80 @@ def mi_sms_login() -> None:
     (log.info if ok else log.error)(msg)
 
 
-def mi_qr_login() -> None:
-    """米游社 App 扫码登录，获取 stoken 并换出 cookie_token。
-
-    注意：2026-09 起米哈游限制了扫码获取的 stoken（仅够换取 cookie_token 做游戏签到），
-    米游币打卡需要完整权限 stoken，请优先使用短信验证码登录。
-    """
+def _mi_qr_web_headers() -> dict:
+    """web 通道扫码的请求头（create/query 共用）"""
     m = CONFIG["mihoyo"]
-    if not m["device_id"]:
-        m["device_id"] = str(uuid.uuid4())
+    return {"Content-Type": "application/json",
+            "x-rpc-app_id": "bll8iq97cem8",
+            "x-rpc-app_version": MI_VERSION,
+            "x-rpc-client_type": "4",
+            "x-rpc-device_id": m["device_id"],
+            "Origin": "https://www.miyoushe.com",
+            "Referer": "https://www.miyoushe.com/",
+            "User-Agent": MI_UA}
 
-    def passport_headers() -> dict:
-        return {"Content-Type": "application/json",
-                "x-rpc-app_id": "dw9y09jqjpxc",
-                "x-rpc-device_id": m["device_id"]}
 
-    def create_ticket():
-        data = http_request("POST", MI_QR_CREATE_URL, headers=passport_headers(), json={})
-        if data.get("retcode") == 0:
-            return data["data"]["url"], data["data"]["ticket"]
-        log.error(f"创建登录二维码失败：{data.get('message')}")
-        return None
+def mi_qr_create() -> tuple:
+    """创建扫码登录二维码（web 通道），返回 (url, ticket)；失败返回 (None, 错误信息)。"""
+    m = CONFIG["mihoyo"]
+    mi_ensure_device_id(m)
+    data = http_request("POST", MI_QR_WEB_CREATE_URL,
+                        headers=_mi_qr_web_headers(), json={})
+    if data.get("retcode") == 0:
+        return data["data"]["url"], data["data"]["ticket"]
+    return None, f"{data.get('retcode')} {data.get('message')}"
 
+
+def mi_qr_query(ticket: str) -> dict:
+    """轮询一次扫码状态，返回 {"status", "payload", "cookies"}。"""
+    data, set_cookies = http_request_with_cookies(
+        "POST", MI_QR_WEB_QUERY_URL, headers=_mi_qr_web_headers(),
+        json={"ticket": ticket})
+    payload = data.get("data", {})
+    return {"status": payload.get("status", ""),
+            "payload": payload,
+            "cookies": set_cookies}
+
+
+def mi_qr_finish(payload: dict, set_cookies: dict) -> str:
+    """扫码确认后的凭据落盘，返回结果消息；无凭据时抛 RuntimeError。"""
+    m = CONFIG["mihoyo"]
+    info = payload.get("user_info", {})
+    if info.get("aid"):
+        m["stuid"] = str(info.get("aid", ""))
+        m["mid"] = str(info.get("mid", ""))
+        m["account_id"] = m["stuid"]
+    got = mi_collect_tokens(m, payload.get("tokens"))
+    # 兜底：web 通道的凭据经常走 Set-Cookie 直接下发
+    if "cookie_token" not in got:
+        ct = (set_cookies or {}).get("cookie_token") or \
+             (set_cookies or {}).get("cookie_token_v2")
+        if ct:
+            m["cookie_token"] = ct
+            got.append("cookie_token")
+    if not got:
+        raise RuntimeError("登录确认成功但未返回任何凭据，请重试")
+    save_config(CONFIG)
+    parts = [p for p in ("stoken", "cookie_token") if p in got]
+    msg = f"扫码登录成功！已获取 {'、'.join(parts)}（uid={m['stuid']}）"
+    if "cookie_token" in got:
+        msg += "，米游币打卡与游戏签到全部可用"
+    if "stoken" in got and "cookie_token" not in got:
+        if not mi_refresh_cookie_token(m):
+            msg += "；cookie_token 未能获取（兑换接口已停用），游戏签到暂不可用"
+    elif "stoken" not in got:
+        msg += "；本次未返回 stoken，米游币打卡将继续使用原有登录态"
+    return msg
+
+
+def mi_qr_login() -> None:
+    """米游社扫码登录（web 通道，CLI 交互封装）。
+
+    2026-12：app 通道的 stoken 兑换 cookie_token 接口已被官方停用（-464），
+    改用 miyoushe web 通道——QR URL 自带 token_types=4，扫码确认后
+    响应直接下发 cookie_token（免兑换）。响应若附带 stoken 也一并收下
+    （米游币打卡需要完整权限 stoken，没有时米游币打卡会被跳过）。
+    """
     def show_qr(url: str) -> None:
         print("\n请用「米游社 App」扫描二维码登录（App → 我 → 左上角扫一扫）：")
         try:
@@ -616,31 +752,23 @@ def mi_qr_login() -> None:
         print(f"也可以把这个链接发到手机上，用手机浏览器打开后确认登录：\n{url}\n")
 
     log.info("正在生成米游社登录二维码...")
-    ticket_info = create_ticket()
-    if not ticket_info:
+    qr_url, ticket = mi_qr_create()
+    if not qr_url:
+        log.error(f"创建登录二维码失败：{ticket}")
         return
-    qr_url, ticket = ticket_info
     show_qr(qr_url)
 
     scanned_hint = False
     deadline = time.time() + 300
     refresh_count = 0
     while time.time() < deadline:
-        data = http_request("POST", MI_QR_QUERY_URL, headers=passport_headers(),
-                            json={"ticket": ticket})
-        status = data.get("data", {}).get("status", "")
+        qr = mi_qr_query(ticket)
+        status = qr["status"]
         if status == "Confirmed":
-            info = data["data"].get("user_info", {})
-            tokens = data["data"].get("tokens", [])
-            if not tokens:
-                log.error("登录确认成功但未返回 stoken，请重试")
-                return
-            m["stuid"] = str(info.get("aid", ""))
-            m["mid"] = str(info.get("mid", ""))
-            m["stoken"] = tokens[0]["token"]
-            if mi_refresh_cookie_token(m):
-                save_config(CONFIG)
-                log.info(f"米游社扫码登录成功！账号 uid={m['stuid']}")
+            try:
+                log.info(mi_qr_finish(qr["payload"], qr["cookies"]))
+            except RuntimeError as e:
+                log.error(str(e))
             return
         if status == "Scanned" and not scanned_hint:
             log.info("已扫码，请在手机上确认登录...")
@@ -651,10 +779,10 @@ def mi_qr_login() -> None:
                 log.error("二维码多次过期仍无人扫码，退出登录流程")
                 return
             log.info("二维码已过期，正在重新生成...")
-            ticket_info = create_ticket()
-            if not ticket_info:
+            qr_url, ticket = mi_qr_create()
+            if not qr_url:
+                log.error(f"创建登录二维码失败：{ticket}")
                 return
-            qr_url, ticket = ticket_info
             show_qr(qr_url)
             scanned_hint = False
         time.sleep(2.5)
@@ -673,6 +801,7 @@ def mi_ensure_web_auth(m: dict) -> bool:
     因此不要在无关流程里调用换取接口，续期后稍等片刻再重试。
     """
     log.info("正在检查米游社登录态...")
+    mi_ensure_device_id(m)
     if m.get("cookie_token") and mi_roles_call(m).get("retcode") == 0:
         return True
     log.info("cookie_token 无效，尝试用 stoken 续期...")
@@ -854,7 +983,8 @@ def mihoyo_run() -> tuple:
                 ok = False
                 errors.extend(game_errors)
     else:
-        log.error("米游社网页端登录态不可用，本次跳过游戏签到（cookie_token 会在下次运行时自动重试）")
+        log.error("米游社网页端登录态不可用，本次跳过游戏签到"
+                  "（兑换接口已被官方停用，请在设置页用扫码登录重新获取凭据）")
         ok = False
         errors.append("网页端登录态不可用，本次游戏签到未执行")
     return ok, errors
@@ -1525,6 +1655,18 @@ def cmd_test() -> int:
     return 0 if report["all_ok"] else 1
 
 
+def mi_ensure_device_id(m: dict) -> None:
+    """确保 device_id 存在；为空时生成并落盘。
+
+    device_id 为空会让所有 x-rpc-device_id 头失效（接口报 -3001 参数不合法），
+    也是设备风控的诱因——凭据首次登录后就固定下来，等同"同一台设备"。
+    """
+    if not m.get("device_id"):
+        m["device_id"] = str(uuid.uuid4())
+        save_config(CONFIG)
+        log.info("device_id 缺失，已生成并保存（等同新设备，首次使用可能触发一次校验）")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="米游社 + 库街区 每日打卡签到小工具")
     parser.add_argument("command", nargs="?", default="run",
@@ -1535,6 +1677,7 @@ def main() -> int:
     setup_logging()
     global CONFIG
     CONFIG = load_config()
+    mi_ensure_device_id(CONFIG["mihoyo"])
 
     if args.command == "login":
         log.info("开始登录配置")

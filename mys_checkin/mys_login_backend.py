@@ -32,6 +32,7 @@ def load_core():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.CONFIG = mod.load_config()
+    mod.mi_ensure_device_id(mod.CONFIG["mihoyo"])
     return mod
 
 
@@ -63,6 +64,48 @@ def send_sms(mobile: str) -> tuple[bool, str]:
     """向手机号发送登录验证码。号码只进本次函数内存。"""
     ck = load_core()
     return ck.mi_sms_send(mobile)
+
+
+def qr_create() -> tuple[bytes | None, str, str]:
+    """创建扫码登录二维码（web 通道），返回 (PNG 字节, 展示文本, ticket)。
+
+    - 成功：PNG 字节非空，展示文本为二维码 URL（兜底展示用），ticket 供轮询
+    - 无 qrcode 库：PNG 为空、展示文本为 URL（界面可展示链接让用户复制）
+    - 接口失败：PNG 为空、展示文本为错误信息
+    凭据不落盘、URL 不打日志。
+    """
+    ck = load_core()
+    url, ticket_or_err = ck.mi_qr_create()
+    if not url:
+        return None, ticket_or_err, ""
+    try:
+        import io
+
+        import qrcode
+        img = qrcode.make(url)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue(), url, ticket_or_err
+    except ImportError:
+        return None, url, ticket_or_err
+
+
+def qr_query(ticket: str) -> dict:
+    """轮询一次扫码状态，返回 {"status", "payload", "cookies"}。
+
+    ticket 是本次二维码的会话键，凭据仅经内核落盘 config.json。
+    """
+    ck = load_core()
+    return ck.mi_qr_query(ticket)
+
+
+def qr_finish(payload: dict, cookies: dict) -> tuple[bool, str]:
+    """扫码确认后的凭据落盘。"""
+    ck = load_core()
+    try:
+        return True, ck.mi_qr_finish(payload, cookies)
+    except RuntimeError as e:
+        return False, str(e)
 
 
 def verify_sms(mobile: str, code: str) -> tuple[bool, str]:
