@@ -283,6 +283,16 @@ def _current_proxy() -> str:
         return ""
 
 
+def _sanitize(text: str) -> str:
+    """日志脱敏：URL/异常文本里的 stoken/cookie/token 参数一律打码（隐私铁律）。
+
+    ConnectionError 等异常会把带查询参数的完整 URL 带进日志，
+    其中可能含 stoken 全文，不能原样落盘。
+    """
+    return re.sub(r"(stoken|cookie_token|ltoken|token|cookie)=[^&\s'\"]+",
+                  r"\1=***", str(text), flags=re.I)
+
+
 def http_request(method: str, url: str, **kwargs) -> dict:
     """带重试的请求，返回 JSON dict；网络异常时返回 {"retcode": -1, "message": ...}
 
@@ -298,9 +308,9 @@ def http_request(method: str, url: str, **kwargs) -> dict:
             return resp.json()
         except (requests.RequestException, json.JSONDecodeError) as e:
             if attempt == 3:
-                log.warning(f"请求失败（已重试 3 次）{url}：{e}")
+                log.warning(f"请求失败（已重试 3 次）{_sanitize(url)}：{_sanitize(e)}")
                 return {"retcode": -1, "message": str(e)}
-            log.warning(f"请求异常（第 {attempt} 次），3 秒后重试：{type(e).__name__}: {e}")
+            log.warning(f"请求异常（第 {attempt} 次），3 秒后重试：{type(e).__name__}: {_sanitize(e)}")
             time.sleep(3)
 
 
@@ -326,9 +336,9 @@ def http_request_with_cookies(method: str, url: str, **kwargs) -> tuple:
             return resp.json(), cookies
         except (requests.RequestException, json.JSONDecodeError) as e:
             if attempt == 3:
-                log.warning(f"请求失败（已重试 3 次）{url}：{e}")
+                log.warning(f"请求失败（已重试 3 次）{_sanitize(url)}：{_sanitize(e)}")
                 return {"retcode": -1, "message": str(e)}, {}
-            log.warning(f"请求异常（第 {attempt} 次），3 秒后重试：{type(e).__name__}: {e}")
+            log.warning(f"请求异常（第 {attempt} 次），3 秒后重试：{type(e).__name__}: {_sanitize(e)}")
             time.sleep(3)
 
 
