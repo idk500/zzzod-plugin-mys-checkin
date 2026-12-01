@@ -198,6 +198,9 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
             content='生成二维码后用米游社 App 扫一扫，游戏签到凭据直接下发',
             btn_list=[self.qr_image_label, self.qr_generate_btn],
         )
+        # SettingCardBase 默认 setFixedHeight(50) 会把 200x200 的二维码
+        # 裁剪成一条横条导致无法扫，这里单独加高卡片容纳完整二维码
+        self.qr_card.setFixedHeight(240)
         content.add_widget(self.qr_card)
 
         # ── 失败协助 ──
