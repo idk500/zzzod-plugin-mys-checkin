@@ -44,7 +44,7 @@ python mys_checkin/mys_login.py status    # 核对登录态与权限
 
 ### 扫码 vs 短信：权限差异（2026-12 更新）
 
-- **游戏签到**只需要 `cookie_token`。2026-12 起米哈游停用了 stoken 兑换 cookie_token 的接口（-464），事后续签全部失效；扫码（miyoushe web 通道，QR 自带 `token_types=4`）确认后凭据**直接下发**，是当前恢复游戏签到的首选路径。
+- **游戏签到**只需要 `cookie_token`。2026-11-20 起米哈游停用了 stoken 兑换 cookie_token 的接口（-464），但插件已内置**全自动续签**：stoken 以米游社 App 身份程序自扫网页端登录票据（scanQRLogin + confirmQRLogin），Set-Cookie 直接下发 cookie_token_v2，无需任何人工操作（对齐内核上游 Maratrain/DailyCheckIn 8329e74）。
 - **米游币打卡**需要完整权限 `stoken`。2026-09 起扫码（App 通道）换来的 stoken 被降权，米游币打卡会报无权限；**短信登录拿到的才是完整权限**。扫码 web 通道默认不补发 stoken，米游币打卡依赖已有 stoken 存活。
 - 结论：**游戏签到坏了就扫码**；**米游币打卡失效时用短信登录**。两者不冲突，GUI 里两条路都有。
 

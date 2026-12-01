@@ -70,6 +70,20 @@ MI_SMS_SEND_URL = "https://passport-api.mihoyo.com/account/ma-cn-verifier/verifi
 MI_SMS_LOGIN_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/loginByMobileCaptcha"
 MI_COOKIE_TOKEN_V2_URL = "https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken"
 MI_PASSPORT_X4_SALT = "xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs"
+# 2026-11-20/21 起官方关闭 stoken 直接兑换 cookie_token 的接口（-464，MiyoQian issue #33/#34）。
+# 替代链路（对齐内核上游 Maratrain/DailyCheckIn 8329e74 与 MiyoQian webcookie.py）：
+# 网页端 createQRLogin 生成登录票据 → 用账号 stoken 以米游社 App 身份
+# scanQRLogin + confirmQRLogin（程序自己"扫码确认"，无需人工）→
+# 网页端 queryQRLoginStatus 的 Set-Cookie 即完整网页登录 v2 Cookie
+MI_DEVICE_FP_URL = "https://public-data-api.mihoyo.com/device-fp/api/getFp"
+MI_AUTO_QR_CREATE_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/web/createQRLogin"
+MI_AUTO_QR_QUERY_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/web/queryQRLoginStatus"
+MI_APP_QR_SCAN_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/scanQRLogin"
+MI_APP_QR_CONFIRM_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/confirmQRLogin"
+MI_WEB_QR_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+MI_WEB_COOKIE_NAMES = ("account_id", "account_id_v2", "account_mid_v2", "cookie_token_v2",
+                       "ltmid_v2", "ltoken_v2", "ltuid", "ltuid_v2")
 MI_RSA_KEY_URLS = [
     "https://passport-api.mihoyo.com/account/ma-cn-passport/app/getRSAKey",
     "https://passport-api.mihoyo.com/account/ma-cn-passport/app/get_by_rsa_key",
@@ -352,9 +366,27 @@ def mi_stoken_cookie(m: dict) -> str:
 
 
 def mi_web_cookie(m: dict) -> str:
+    # 网页端扫码链路换到的 v2 Cookie：v2 值同时顶到 v1 字段名（老接口仍读
+    # cookie_token / ltoken / account_id，对齐 MiyoQian build_cookie_header）
+    web_cookies = {k: str(v) for k, v in (m.get("web_cookies") or {}).items()
+                   if v and isinstance(v, str)}
+    if web_cookies.get("cookie_token_v2"):
+        stuid, mid = m.get("stuid", ""), m.get("mid", "")
+        merged = dict(web_cookies)
+        merged.setdefault("account_id", stuid)
+        merged.setdefault("account_id_v2", stuid)
+        merged.setdefault("ltuid", stuid)
+        merged.setdefault("ltuid_v2", stuid)
+        merged.setdefault("account_mid_v2", mid)
+        merged.setdefault("ltmid_v2", mid)
+        merged["cookie_token"] = web_cookies["cookie_token_v2"]
+        if web_cookies.get("ltoken_v2"):
+            merged["ltoken"] = web_cookies["ltoken_v2"]
+        merged["login_uid"] = stuid
+        return "; ".join(f"{k}={v}" for k, v in merged.items())
     account_id = m.get("account_id") or m.get("stuid", "")
     ct = m.get("cookie_token", "")
-    # v2 凭据配 v2 身份字段（2026-12 web 通道扫码下发的是 cookie_token_v2）
+    # v2 凭据配 v2 身份字段（扫码下发的是 cookie_token_v2）
     if ct.startswith("v2_"):
         return f"account_id_v2={account_id};cookie_token_v2={ct}"
     return f"account_id={account_id};cookie_token={ct}"
@@ -398,11 +430,11 @@ def mi_app_headers(m: dict, body: str) -> dict:
     }
 
 
-def ds_x4(query: str = "") -> str:
+def ds_x4(query: str = "", body: str = "") -> str:
     """passport 接口专用 DS 签名（x4 salt，DS2 风格）"""
     t = str(int(time.time()))
     r = str(random.randint(100000, 200000))
-    return f"{t},{r},{md5(f'salt={MI_PASSPORT_X4_SALT}&t={t}&r={r}&b=&q={query}')}"
+    return f"{t},{r},{md5(f'salt={MI_PASSPORT_X4_SALT}&t={t}&r={r}&b={body}&q={query}')}"
 
 
 def mi_exchange_cookie_token(m: dict) -> bool:
@@ -437,18 +469,149 @@ def mi_exchange_cookie_token(m: dict) -> bool:
     return False
 
 
-def mi_refresh_cookie_token(m: dict) -> bool:
-    """用 stoken 换新的 cookie_token。
+def mi_get_server_fp(m: dict) -> str:
+    """向官方 getFp 申请服务器签发的 device_fp 并缓存到配置。
 
-    2026-12：官方已停用两个兑换接口（-464/-5300/1002，对 App 通道 stoken），
-    stoken 本身可能还有效（米游币打卡可用），但 cookie_token 只能通过
-    重新登录（扫码走 web 通道直接下发）获得。
+    本地硬编码/随机的 13 位 fp 没在服务器登记过：登录本身能过，但凭证后续
+    换证、使用都可能被风控拦截（对齐内核上游与 MiyoQian devicefp.py 的结论）。
+    """
+    if m.get("device_fp"):
+        return m["device_fp"]
+    device_id = m.get("device_id") or ""
+    if not device_id:
+        return ""
+    body = {
+        # getFp 的 device_id 是 Android ID 形态（16 位十六进制），由 bbs device_id 稳定推出
+        "device_id": uuid.uuid5(uuid.NAMESPACE_URL, f"android_id:{device_id}").hex[:16],
+        "seed_id": str(uuid.uuid4()),
+        "seed_time": str(int(time.time() * 1000)),
+        "platform": "2",
+        # 这里的 device_fp 只是种子，服务器会另发一个
+        "device_fp": "".join(random.choice("0123456789abcdef") for _ in range(13)),
+        "app_name": "bbs_cn",
+        "ext_fields": json.dumps({
+            "oaid": str(uuid.uuid5(uuid.NAMESPACE_URL, f"oaid:{device_id}")),
+            "board": "pineapple",
+            "brand": "Xiaomi",
+            "manufacturer": "Xiaomi",
+            "model": "23127PN0CC",
+            "osVersion": "14",
+            "sdkVersion": "34",
+            "packageName": "com.mihoyo.hyperion",
+            "packageVersion": MI_VERSION,
+        }, ensure_ascii=False, separators=(",", ":")),
+        "bbs_device_id": device_id,
+    }
+    data = http_request("POST", MI_DEVICE_FP_URL, json=body)
+    payload = data.get("data") or {}
+    fp = str(payload.get("device_fp") or data.get("device_fp") or "")
+    if data.get("retcode") == 0 and payload.get("code") == 200 and re.match(r"^[0-9a-f]{13}$", fp):
+        m["device_fp"] = fp
+        save_config(CONFIG)
+        log.info("米游社 device_fp 已向服务器申请并保存")
+        return fp
+    log.warning(f"getFp 申请 device_fp 失败（retcode={data.get('retcode')} code={payload.get('code')}），"
+                f"后续请求将不带 fp")
+    return ""
+
+
+def mi_web_qr_cookies(m: dict) -> dict:
+    """stoken 驱动的网页端扫码登录，返回完整网页 Cookie dict（失败返回 None）。
+
+    2026-11-20/21 起 passport 的 getCookieAccountInfoBySToken 对第三方程序一律
+    返回 -464，旧的「stoken 直接换 cookie_token」链路不可用。替代链路：网页端
+    createQRLogin 生成登录票据 → 用账号 stoken 以米游社 App 身份
+    scanQRLogin + confirmQRLogin → 网页端 queryQRLoginStatus 的 Set-Cookie
+    就是完整网页登录 Cookie，整个过程只用账号自己的 stoken，无需人工扫码。
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    if not (m.get("stoken") and m.get("stuid") and m.get("mid")):
+        log.warning("缺少 stoken/stuid/mid，无法走网页端扫码链路换 Cookie")
+        return None
+    fp = mi_get_server_fp(m)
+    web = requests.Session()
+    web.trust_env = False
+    app = requests.Session()
+    app.trust_env = False
+    web_headers = {
+        "x-rpc-app_id": "bll8iq97cem8",
+        "x-rpc-client_type": "4",
+        "x-rpc-device_id": str(m["device_id"]).lower(),
+        "User-Agent": MI_WEB_QR_UA,
+        "Origin": "https://user.mihoyo.com",
+        "Referer": "https://user.mihoyo.com/",
+        "Content-Type": "application/json",
+    }
+    app_headers = {
+        "x-rpc-app_id": "bll8iq97cem8",
+        "x-rpc-client_type": "2",
+        "x-rpc-app_version": MI_VERSION,
+        "x-rpc-device_id": m["device_id"],
+        "x-rpc-device_name": "LAPTOP-TOOL",
+        "x-rpc-device_model": "PC",
+        "User-Agent": f"Mozilla/5.0 (Linux; Android 14) Mobile miHoYoBBS/{MI_VERSION}",
+        "Content-Type": "application/json",
+        "Cookie": mi_stoken_cookie(m),
+        "DS": ds_x4(body=""),
+    }
+    if fp:
+        app_headers["x-rpc-device_fp"] = fp
+
+    def _check(data: dict, step: str) -> dict:
+        if data.get("retcode") != 0:
+            raise RuntimeError(f"{step}失败：{data.get('retcode')} {data.get('message')}")
+        return data.get("data") or {}
+
+    try:
+        payload = _check(web.post(MI_AUTO_QR_CREATE_URL, headers=web_headers,
+                                  json={}, timeout=(7, TIMEOUT)).json(), "生成网页登录票据")
+        ticket = str(payload.get("ticket") or "")
+        query = parse_qs(urlparse(str(payload.get("url") or "")).query)
+        token_types = [int(x) for x in (query.get("token_types") or ["4"])[0].split(",")
+                       if x.isdigit()] or [4]
+        if not ticket:
+            raise RuntimeError("生成网页登录票据失败：接口未返回 ticket")
+        body = json.dumps({"ticket": ticket, "token_types": token_types},
+                          separators=(",", ":"))
+        app_headers["DS"] = ds_x4(body=body)
+        for url, name in ((MI_APP_QR_SCAN_URL, "扫码确认"), (MI_APP_QR_CONFIRM_URL, "确认登录")):
+            _check(app.post(url, headers=app_headers, data=body,
+                            timeout=(7, TIMEOUT)).json(), name)
+        deadline = time.monotonic() + 20
+        while True:
+            status = _check(web.post(MI_AUTO_QR_QUERY_URL, headers=web_headers,
+                                     json={"ticket": ticket},
+                                     timeout=(7, TIMEOUT)).json(), "查询网页登录状态")
+            if status.get("status") == "Confirmed":
+                break
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"网页登录未确认（状态 {status.get('status')}）")
+            time.sleep(1.5)
+        cookies = {name: web.cookies.get(name) for name in MI_WEB_COOKIE_NAMES}
+        cookies = {k: str(v) for k, v in cookies.items() if v}
+        if not cookies.get("cookie_token_v2"):
+            raise RuntimeError(f"网页登录未下发 cookie_token_v2（拿到 {list(cookies)}）")
+        return cookies
+    except RuntimeError as e:
+        log.warning(f"网页端扫码链路换 Cookie 失败：{e}")
+        return None
+    except (requests.RequestException, ValueError, KeyError) as e:
+        log.warning(f"网页端扫码链路请求异常：{type(e).__name__}: {_sanitize(e)}")
+        return None
+
+
+def mi_refresh_cookie_token(m: dict) -> bool:
+    """用 stoken 换新的网页端登录态：passport 兑换 → 旧接口 → 网页端扫码链路。
+
+    2026-11-20/21 起官方关闭两个兑换接口（-464），前两级通常都会失败；
+    第三级"stoken 驱动扫码链路"是官方留存的自助通道，全程无需人工扫码。
     """
     if not m.get("stoken"):
         return False
     if mi_exchange_cookie_token(m):
         return True
-    # 回退：旧接口
+    # 回退 1：旧接口（对已建立会话的 stoken 通常有效）
     data = http_request("GET", MI_COOKIE_TOKEN_URL,
                         headers={"Accept": "application/json",
                                  "Cookie": mi_stoken_cookie(m)})
@@ -461,10 +624,20 @@ def mi_refresh_cookie_token(m: dict) -> bool:
         log.info("米游社 cookie_token 已自动刷新")
         return True
     if rc in MI_EXCHANGE_RETIRED_CODES:
-        log.info("stoken 兑换 cookie_token 的接口已被米游社停用（-464），"
-                 "请在设置页用扫码登录重新获取签到凭据（米游币打卡不受影响）")
+        log.info("stoken 兑换接口已被米游社停用（-464），改走网页端扫码链路自动续期...")
     else:
-        log.warning(f"cookie_token 续期失败：{rc} {data.get('message')}")
+        log.warning(f"cookie_token 兑换失败：{rc} {data.get('message')}")
+    # 回退 2：网页端扫码链路（官方关闭兑换接口后的自助替代，无需人工扫码）
+    web_cookies = mi_web_qr_cookies(m)
+    if web_cookies:
+        m["web_cookies"] = web_cookies
+        m["cookie_token"] = web_cookies["cookie_token_v2"]
+        if not m.get("account_id"):
+            m["account_id"] = m.get("stuid", "")
+        save_config(CONFIG)
+        log.info("米游社网页端登录态已通过扫码链路自动换出（cookie_token_v2）")
+        return True
+    log.warning("自动续期全部失败，请在设置页用扫码登录重新获取凭据（米游币打卡不受影响）")
     return False
 
 
