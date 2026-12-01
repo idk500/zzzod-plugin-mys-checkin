@@ -246,10 +246,14 @@ class MysCheckinApp(ZApplication):
             return self.round_success(self.STATUS_SKIP)
         return self._run_checkin('test' if self.config.probe_mode else 'run')
 
-    @node_from(from_name='执行签到')
+    @node_from(from_name='执行签到', success=False)
     @operation_node(name='失败协助')
     def assist_on_fail(self) -> OperationRoundResult:
         """失败时给出三态明细；登录态失效且开关打开则弹窗协助，超时不阻塞。"""
+        if self.skip_today:
+            # 兜底：跳过路径（round_success）按边定义本不应进入本节点，
+            # 防御边配置被改动后拿 None 的 proc_returncode 误报"子进程超时"
+            return self.round_success(self.STATUS_SKIP)
         if self.proc_returncode == 0:
             return self.round_success()
         if self.proc_returncode is None:
@@ -281,6 +285,8 @@ class MysCheckinApp(ZApplication):
         return self.round_fail(self.fail_message
                                + '；登录助手超时或未完成登录，已跳过且不阻塞后续应用')
 
+    @node_from(from_name='执行签到')
+    @node_from(from_name='失败协助', success=False)
     @node_from(from_name='失败协助')
     @operation_node(name='汇总结果')
     def summarize(self) -> OperationRoundResult:
