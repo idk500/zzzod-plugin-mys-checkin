@@ -82,6 +82,7 @@ python mys_checkin/mys_login.py status    # 核对登录态与权限
 
 ## 更新记录
 
+- **0.4.3**：二维码渲染不再依赖用户环境——`qrcode` 库（MIT）随发布包 vendor 分发（`vendor/qrcode`），修复部分用户「找不到二维码组件导致二维码不能显示」；兜底展示改为可选中输入框 + 「复制链接」按钮（原链接样式不可复制且被截断）
 - **0.4.2**：`plugin.json` 摘要与 README 更新记录对齐 0.3.x/0.4.x 实际能力（扫码登录、全自动续签）
 - **0.4.1**：修复跳过路径误入失败协助节点——「今日已完成」跳过时误报「子进程超时或启动失败」并中断一条龙；失败协助只在真正失败时进入，失败汇总也落盘
 - **0.4.0**：全自动续签——移植内核上游（Maratrain/DailyCheckIn `8329e74`）stoken 驱动网页端扫码链路（scanQRLogin+confirmQRLogin 程序自扫），cookie_token 过期自动续期免人工，适配 2026-12 官方停用兑换接口（-464）；device_fp 改服务器签发并缓存；请求重试日志脱敏 stoken/cookie

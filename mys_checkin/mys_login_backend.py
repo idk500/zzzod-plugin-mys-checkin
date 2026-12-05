@@ -70,9 +70,13 @@ def qr_create() -> tuple[bytes | None, str, str]:
     """创建扫码登录二维码（web 通道），返回 (PNG 字节, 展示文本, ticket)。
 
     - 成功：PNG 字节非空，展示文本为二维码 URL（兜底展示用），ticket 供轮询
-    - 无 qrcode 库：PNG 为空、展示文本为 URL（界面可展示链接让用户复制）
+    - 二维码渲染失败：PNG 为空、展示文本为 URL（界面展示可复制的链接）
     - 接口失败：PNG 为空、展示文本为错误信息
     凭据不落盘、URL 不打日志。
+
+    qrcode 库优先用插件自带副本（vendor/qrcode，MIT，随发布包分发），
+    用户环境无需额外安装；site-packages 里已装的版本会因 sys.path 顺序被
+    vendor 副本遮蔽，两边行为一致。
     """
     ck = load_core()
     url, ticket_or_err = ck.mi_qr_create()
@@ -80,13 +84,19 @@ def qr_create() -> tuple[bytes | None, str, str]:
         return None, ticket_or_err, ""
     try:
         import io
+        import sys
 
+        vendor_str = str(VENDOR)
+        if vendor_str not in sys.path:
+            sys.path.insert(0, vendor_str)
+        sys.modules.pop("qrcode", None)  # 确保本次 import 解析到 vendor 副本
         import qrcode
+
         img = qrcode.make(url)
         buf = io.BytesIO()
         img.save(buf, "PNG")
         return buf.getvalue(), url, ticket_or_err
-    except ImportError:
+    except Exception:
         return None, url, ticket_or_err
 
 

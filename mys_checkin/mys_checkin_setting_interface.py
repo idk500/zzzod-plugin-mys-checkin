@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 from qfluentwidgets import FluentIcon, InfoBar, LineEdit, PushButton
 
 from one_dragon.base.operation.application import application_const
@@ -192,11 +192,21 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
         self.qr_image_label.setFixedSize(200, 200)
         self.qr_generate_btn = PushButton(text=gt('生成二维码'))
         self.qr_generate_btn.clicked.connect(self._on_qr_generate)
+        # 二维码组件缺失时的兜底：可选中可复制的链接输入框（默认隐藏）
+        self.qr_url_input = LineEdit()
+        self.qr_url_input.setReadOnly(True)
+        self.qr_url_input.setPlaceholderText('二维码组件不可用时的登录链接')
+        self.qr_url_input.setVisible(False)
+        self.qr_url_input.setMinimumWidth(220)
+        self.qr_copy_btn = PushButton(text=gt('复制链接'))
+        self.qr_copy_btn.setVisible(False)
+        self.qr_copy_btn.clicked.connect(self._on_qr_copy)
         self.qr_card = MultiPushSettingCard(
             icon=FluentIcon.QRCODE,
             title='扫码登录（推荐）',
             content='生成二维码后用米游社 App 扫一扫，游戏签到凭据直接下发',
-            btn_list=[self.qr_image_label, self.qr_generate_btn],
+            btn_list=[self.qr_image_label, self.qr_generate_btn,
+                      self.qr_url_input, self.qr_copy_btn],
         )
         # SettingCardBase 默认 setFixedHeight(50) 会把 200x200 的二维码
         # 裁剪成一条横条导致无法扫，这里单独加高卡片容纳完整二维码
@@ -308,6 +318,8 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
                 pix.scaled(self.qr_image_label.size(),
                            Qt.AspectRatioMode.KeepAspectRatio,
                            Qt.TransformationMode.SmoothTransformation))
+            self.qr_url_input.setVisible(False)
+            self.qr_copy_btn.setVisible(False)
             self._qr_ticket = ticket
             self.qr_card.setContent('请用米游社 App → 我 → 左上角扫一扫')
             self._qr_poll = QrPollRunner(ticket, self)
@@ -315,14 +327,28 @@ class MysCheckinSettingInterface(VerticalScrollInterface):
             self._qr_poll.done_signal.connect(self._on_qr_done)
             self._qr_poll.start()
         elif text.startswith('http'):
-            # 无 qrcode 库的兜底：展示链接让用户复制到手机浏览器打开
+            # 二维码渲染失败的兜底：可选中可复制的链接（不再塞进 content
+            # 标签——那里不可选中且会被截断）
             self.qr_image_label.clear()
-            self.qr_card.setContent(f'二维码组件缺失，请将此链接发到手机上打开后确认登录：\n{text}')
+            self.qr_url_input.setText(text)
+            self.qr_url_input.setVisible(True)
+            self.qr_copy_btn.setVisible(True)
+            self.qr_card.setContent('二维码组件不可用：点击「复制链接」发到手机'
+                                    '浏览器打开，确认登录即可')
             self._show_toast('请复制链接到手机浏览器完成登录', error=False)
         else:
             self.qr_image_label.clear()
+            self.qr_url_input.setVisible(False)
+            self.qr_copy_btn.setVisible(False)
             self.qr_card.setContent(f'生成失败：{text}')
             self._show_toast(f'生成二维码失败：{text}', error=True)
+
+    def _on_qr_copy(self) -> None:
+        """复制兜底链接到剪贴板。"""
+        url = self.qr_url_input.text()
+        if url:
+            QApplication.clipboard().setText(url)
+            self._show_toast('链接已复制，可发送到手机浏览器打开', error=False)
 
     def _on_qr_status(self, status: str) -> None:
         if status == 'Scanned':
