@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from typing import ClassVar
@@ -17,9 +19,21 @@ from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
 from zzz_od.context.zzz_context import ZContext
 
-from . import mys_checkin_const
+from . import mys_checkin_const, mys_login_backend
 from .mys_checkin_config import MysCheckinConfig
 from .zzz_compat import factory_record_kwargs
+
+
+def _can_spawn_python() -> bool:
+    """判断 sys.executable 是否为可直接运行 .py 脚本的 Python 解释器。
+
+    Runtime 打包版（如 OneDragon-RuntimeLauncher.exe）下 sys.executable 指向启动器本身，
+    直接传脚本路径会触发启动器 argparse 报错（退出码 2）。
+    """
+    if getattr(sys, 'frozen', False):
+        return False
+    name = os.path.basename(sys.executable or '').lower()
+    return name in ('python', 'python.exe', 'pythonw', 'pythonw.exe') or name.startswith('python3')
 
 
 def build_result_message(result: dict | None, proc_output: list[str] | None = None,
@@ -119,7 +133,12 @@ class MysCheckinApp(ZApplication):
         return True
 
     def _run_checkin(self, command: str) -> OperationRoundResult:
-        """托管子进程执行 checkin.py，输出实时落日志"""
+        """执行 checkin.py，输出实时落日志。
+
+        普通 Python 环境走子进程隔离；打包版运行时（sys.executable 非 python）走工作线程内置调用。
+        """
+        if not _can_spawn_python():
+            return self._run_checkin_in_process(command)
         cmd = [sys.executable, self.checkin_py, command]
         log.info('[米游社签到] 执行: %s (超时 %ds)', ' '.join(cmd[1:]),
                  self.config.timeout_seconds)
@@ -155,6 +174,100 @@ class MysCheckinApp(ZApplication):
             return self.round_fail(f'checkin.py 退出码 {self.proc_returncode}: {tail}')
         return self.round_success()
 
+    def _run_checkin_in_process(self, command: str) -> OperationRoundResult:
+        """打包版运行时下，在工作线程中直接加载并执行 vendored checkin.py 内核。"""
+        log.info('[米游社签到] 执行(内置): %s %s (超时 %ds)',
+                 self.checkin_py, command, self.config.timeout_seconds)
+        captured: list[str] = []
+        self.proc_output = captured
+        self.last_result = None  # 防止误读上一轮的 last_result.json
+        self.proc_returncode = None
+
+        output_lock = threading.Lock()
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                try:
+                    msg = self.format(record)
+                except Exception:
+                    msg = record.getMessage()
+                with output_lock:
+                    captured.append(msg)
+                if record.levelno >= logging.WARNING:
+                    log.warning('[checkin] %s', msg)
+                else:
+                    log.info('[checkin] %s', msg)
+
+        result_box: dict[str, object] = {}
+
+        def _worker() -> None:
+            ck_logger = None
+            added_handlers: list[logging.Handler] = []
+            old_propagate = True
+            old_level = logging.NOTSET
+            try:
+                ck = mys_login_backend.load_core()
+                ck_logger = ck.log
+                old_propagate = ck_logger.propagate
+                old_level = ck_logger.level
+                ck_logger.propagate = False
+                ck_logger.setLevel(logging.INFO)
+
+                capture_handler = _CaptureHandler()
+                capture_handler.setFormatter(logging.Formatter('%(message)s'))
+                ck_logger.addHandler(capture_handler)
+                added_handlers.append(capture_handler)
+
+                try:
+                    ck.LOG_DIR.mkdir(exist_ok=True)
+                    file_handler = logging.FileHandler(
+                        ck.LOG_DIR / f'checkin_{datetime.now():%Y-%m-%d}.log',
+                        encoding='utf-8',
+                    )
+                    file_handler.setFormatter(logging.Formatter(
+                        '%(asctime)s [%(levelname)s] %(message)s',
+                        datefmt='%Y-%m-%d %H:%M:%S',
+                    ))
+                    ck_logger.addHandler(file_handler)
+                    added_handlers.append(file_handler)
+                except Exception:
+                    pass
+
+                rc = ck.cmd_test() if command == 'test' else ck.cmd_run()
+                result_box['rc'] = int(rc)
+            except Exception as e:
+                result_box['error'] = e
+            finally:
+                if ck_logger is not None:
+                    for h in added_handlers:
+                        try:
+                            ck_logger.removeHandler(h)
+                            h.close()
+                        except Exception:
+                            pass
+                    ck_logger.propagate = old_propagate
+                    ck_logger.setLevel(old_level)
+
+        worker = threading.Thread(
+            target=_worker, name='mys_checkin_worker', daemon=True)
+        worker.start()
+        worker.join(timeout=self.config.timeout_seconds)
+
+        if worker.is_alive():
+            return self.round_fail(
+                f'签到执行超时({self.config.timeout_seconds}s)，'
+                f'可在配置调大 timeout_seconds')
+
+        if 'error' in result_box:
+            return self.round_fail(f'签到内核执行异常: {result_box["error"]}')
+
+        self.proc_returncode = int(result_box.get('rc', 1))
+        if self.proc_returncode != 0:
+            tail = ' | '.join(self.proc_output[-3:])
+            return self.round_fail(
+                f'checkin.py 退出码 {self.proc_returncode}: {tail}')
+        return self.round_success()
+
     # ---------- 登录协助弹窗 ----------
 
     def _file_mtime(self, path: str) -> float | None:
@@ -175,6 +288,9 @@ class MysCheckinApp(ZApplication):
         """
         wait = self.config.popup_wait_seconds
         mtime_before = self._file_mtime(self.config_json)
+        if not _can_spawn_python():
+            log.warning('[米游社签到] 当前为打包版运行时，跳过独立登录弹窗（请到插件设置页重新登录）')
+            return False
         cmd = [sys.executable, self.dialog_py, '--auto-close', str(wait)]
         log.info('[米游社签到] 弹出登录助手 (最多等待 %ds，超时自动关闭不影响一条龙)', wait)
         child_env = dict(os.environ)
